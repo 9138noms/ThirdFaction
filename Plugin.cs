@@ -894,173 +894,40 @@ public class Plugin : BaseUnityPlugin
     // LeaderboardFactionDisplay.SetFaction → Setup(hq, rightClickMenu).
     // Resume() destroys the Leaderboard GameObject, so each pause/end-of-
     // mission show creates a fresh one — Awake-as-Postfix runs every time.
-    [HarmonyPatch(typeof(Leaderboard), "Awake")]
-    static class Patch_Leaderboard_Awake
+    // The current game splits the leaderboard into a list and native item components.
+    // Keep the game's initialization, join buttons, event subscriptions and layout.
+    [HarmonyPatch(typeof(NuclearOption.UI.LeaderboardFactionList), "SetupHQs")]
+    static class Patch_Leaderboard_SetupHQs
     {
-        // Skip the patch class entirely if the game ever renames Awake on
-        // Leaderboard. Without this, PatchAll() throws and aborts every
-        // patch declared after this one (the v1.6.2 fallout).
-        static bool Prepare()
-        {
-            return AccessTools.Method(typeof(Leaderboard), "Awake") != null;
-        }
-
         [HarmonyPostfix]
-        static void Postfix(Leaderboard __instance)
+        static void Postfix(NuclearOption.UI.LeaderboardFactionList __instance)
         {
-            if (PmcFaction == null || PmcHQ == null) return;
-
-            try
-            {
-                var t = Traverse.Create(__instance);
-                var displays = (Array)t.Field("factionDisplays").GetValue();
-                var rightClick = t.Field("leaderBoardRightClick").GetValue();
-                if (displays == null) return;
-
-                var displayType = displays.GetType().GetElementType();
-                var hqProp = displayType.GetProperty("HQ", BindingFlags.Public | BindingFlags.Instance);
-
-                // If PMC is already in there (paranoid guard), nothing to do.
-                for (int i = 0; i < displays.Length; i++)
-                {
-                    var existing = displays.GetValue(i);
-                    if (existing == null) continue;
-                    if (hqProp?.GetValue(existing) is FactionHQ hq && hq == PmcHQ) return;
-                }
-
-                // Expand the array by one slot, clone the last display's UI.
-                var newDisplays = ExpandLeaderboardDisplays(displays, displays.Length + 1);
-                if (newDisplays == displays || newDisplays.Length <= displays.Length)
-                {
-                    Log.LogWarning("Leaderboard expand returned no new slot — skipping PMC inject");
-                    return;
-                }
-                t.Field("factionDisplays").SetValue(newDisplays);
-
-                // Wire up the new slot to PMC HQ.
-                var setupMethod = displayType.GetMethod("Setup",
-                    BindingFlags.Public | BindingFlags.Instance,
-                    null,
-                    new[] { typeof(FactionHQ), rightClick?.GetType() ?? typeof(object) },
-                    null);
-                if (setupMethod == null)
-                {
-                    // Fall back to any Setup(FactionHQ, *) overload.
-                    foreach (var m in displayType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
-                    {
-                        if (m.Name != "Setup") continue;
-                        var ps = m.GetParameters();
-                        if (ps.Length == 2 && ps[0].ParameterType == typeof(FactionHQ))
-                        {
-                            setupMethod = m;
-                            break;
-                        }
-                    }
-                }
-                if (setupMethod == null)
-                {
-                    Log.LogWarning("LeaderboardFactionDisplay.Setup(FactionHQ, *) not found — leaderboard PMC slot will be blank");
-                    return;
-                }
-
-                var newSlot = newDisplays.GetValue(newDisplays.Length - 1);
-                setupMethod.Invoke(newSlot, new object[] { PmcHQ, rightClick });
-
-                // Awake already called OnPlayersChanged → DisplayPlayers on the
-                // pre-existing BDF/PALA slots BEFORE our Postfix appended PMC,
-                // so the cloned PMC slot is still showing the source slot's
-                // baked-in titleText/factionFlag/factionScore (PALA's). Force
-                // DisplayPlayers on just this slot so it picks up PMC's faction
-                // strings + logo.
-                var displayPlayersMethod = displayType.GetMethod("DisplayPlayers",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                displayPlayersMethod?.Invoke(newSlot, null);
-
-                // Subscribe to PMC's onPlayerChangedFaction so the leaderboard
-                // refreshes when players join/leave PMC, matching what the
-                // original Awake does for BDF/PALA.
-                var onPlayersChanged = AccessTools.Method(typeof(Leaderboard), "OnPlayersChanged");
-                if (onPlayersChanged != null)
-                {
-                    var del = (Action)Delegate.CreateDelegate(typeof(Action), __instance, onPlayersChanged);
-                    var addEvent = typeof(FactionHQ).GetEvent("onPlayerChangedFaction");
-                    addEvent?.AddEventHandler(PmcHQ, del);
-                }
-
-                Log.LogInfo($"Leaderboard PMC slot injected (total displays: {newDisplays.Length})");
-            }
-            catch (Exception ex)
-            {
-                Log.LogError($"Leaderboard PMC inject failed: {ex}");
-            }
-        }
-    }
-
-    // ==========================================================
-    //  Leaderboard display expansion helpers
-    // ==========================================================
-    static Array ExpandLeaderboardDisplays(Array existing, int targetCount)
-    {
-        var displayType = typeof(Leaderboard).GetNestedType("LeaderboardFactionDisplay", BindingFlags.NonPublic);
-        if (displayType == null) { Log.LogError("LeaderboardFactionDisplay type not found"); return existing; }
-
-        var newArr = Array.CreateInstance(displayType, targetCount);
-        Array.Copy(existing, newArr, existing.Length);
-
-        // Hotfix split `entries` → `allEntries` + `activeEntries` AND made
-        // some fields public (allEntries, activeEntries, scrollView). Search
-        // both visibilities so we don't break across versions.
-        const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-        var entriesField = displayType.GetField("entries", F);
-        var allEntriesField = displayType.GetField("allEntries", F);
-        var activeEntriesField = displayType.GetField("activeEntries", F);
-        var titleField = displayType.GetField("titleText", F);
-        var flagField = displayType.GetField("factionFlag", F);
-        var scoreField = displayType.GetField("factionScore", F);
-        var contentField = displayType.GetField("playerListContent", F);
-        var scrollField = displayType.GetField("scrollView", F);
-        var prefabField = displayType.GetField("playerEntryPrefab", F);
-
-        if (scrollField == null)
-        {
-            Log.LogError("LeaderboardFactionDisplay.scrollView not found — leaderboard layout changed");
-            return existing;
+            __instance.StartCoroutine(AddPmcWhenReady(__instance));
         }
 
-        var src = existing.GetValue(existing.Length - 1);
-        var srcScroll = (RectTransform)scrollField.GetValue(src);
-        var otherScroll = (RectTransform)scrollField.GetValue(existing.GetValue(0));
-        var srcRoot = FindDisplayRoot(srcScroll.transform, otherScroll.transform);
-
-        for (int i = existing.Length; i < targetCount; i++)
+        static System.Collections.IEnumerator AddPmcWhenReady(NuclearOption.UI.LeaderboardFactionList list)
         {
-            var clonedGo = UnityEngine.Object.Instantiate(srcRoot.gameObject, srcRoot.parent);
-            clonedGo.name = $"LeaderboardDisplay_PMC_{i}";
-            var clonedRoot = clonedGo.GetComponent<RectTransform>();
+            while (list != null && PmcFaction != null && PmcHQ == null) yield return null;
+            if (list == null || PmcHQ == null) yield break;
+            var fields = Traverse.Create(list);
+            var displays = fields.Field("factionDisplays").GetValue<NuclearOption.UI.LeaderboardFactionItem[]>();
+            if (displays == null || displays.Length == 0 || displays.Any(d => d == null || d.HQ == null)) yield break;
+            if (displays.Any(d => d.HQ == PmcHQ)) yield break;
 
-            var disp = Activator.CreateInstance(displayType);
-            if (prefabField != null)
-                prefabField.SetValue(disp, prefabField.GetValue(src));
-
-            // Setup() reads/AddRange's into these lists, so they must already
-            // exist as instances — not null — when Setup is invoked.
-            if (entriesField != null)
-                entriesField.SetValue(disp, Activator.CreateInstance(entriesField.FieldType));
-            if (allEntriesField != null)
-                allEntriesField.SetValue(disp, Activator.CreateInstance(allEntriesField.FieldType));
-            if (activeEntriesField != null)
-                activeEntriesField.SetValue(disp, Activator.CreateInstance(activeEntriesField.FieldType));
-
-            MapField(src, disp, titleField, (RectTransform)srcRoot, clonedRoot);
-            MapField(src, disp, flagField, (RectTransform)srcRoot, clonedRoot);
-            MapField(src, disp, scoreField, (RectTransform)srcRoot, clonedRoot);
-            MapField(src, disp, contentField, (RectTransform)srcRoot, clonedRoot);
-            MapField(src, disp, scrollField, (RectTransform)srcRoot, clonedRoot);
-
-            newArr.SetValue(disp, i);
-            Log.LogInfo($"Expanded Leaderboard: added display #{i}");
+            // Clone a native item: serialized button/text/menu references are remapped by Unity.
+            var template = displays[displays.Length - 1];
+            var extra = UnityEngine.Object.Instantiate(template, template.transform.parent);
+            extra.name = "LeaderboardDisplay_PMC";
+            extra.SetupHq(PmcHQ);
+            var expanded = displays.Concat(new[] { extra }).ToArray();
+            // Unsubscribe BEFORE replacing the array, then let the native implementation
+            // subscribe every faction and refresh all player lists / row heights.
+            fields.Method("RemovePlayerFactionEvent").GetValue();
+            fields.Field("factionDisplays").SetValue(expanded);
+            if (list.isActiveAndEnabled) fields.Method("AddPlayerFactionEvent").GetValue();
+            else fields.Method("OnPlayersChanged").GetValue();
+            Log.LogInfo($"Leaderboard PMC slot injected (total displays: {expanded.Length})");
         }
-        return newArr;
     }
 
     // ==========================================================
